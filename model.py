@@ -79,6 +79,8 @@ class Transformer:
 
 enc = tiktoken.get_encoding('gpt2')
 
+# TODO: automate a huge script of automatic ablations that runs on server, sweep across
+# permutations of hyperparameters with wandb runs/serialize loss, lr, etc.. over time
 def train():
   # heuristics:
   # * d_model/d_head = n_heads (1:1)
@@ -91,10 +93,12 @@ def train():
   # pre-training
   flat = np.memmap("train.bin", dtype=np.uint16, mode='r')
   T = ctx_len
-  train_data = np.lib.stride_tricks.as_strided(flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize))
+  train_data = np.lib.stride_tricks.as_strided(
+    flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize)
+  )
   # figure out heuristics/standard relaitonships between
   # batch size and loss behaviour/quality
-  n_epochs, batch_size = 20, 8
+  n_epochs, batch_size = 100, 16
 
   def get_batch():
     idx = np.random.randint(0, train_data.shape[0], batch_size)
@@ -112,7 +116,12 @@ def train():
   # https://arxiv.org/abs/1608.03983
   def cosine_decay(t, lr_min, lr_max, t_warmup, t_max):
     return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos((t*np.pi) / t_max))
-  get_lr = partial(cosine_decay, lr_min=1e-5, lr_max=1e-3, t_warmup=5, t_max=20)
+  get_lr = partial(cosine_decay, lr_min=1e-5, lr_max=1e-3, t_warmup=20, t_max=n_epochs)
+
+  # think about batch size * epochs and relate to roughly how much of the training distribution
+  # it sees at each point etc... overfitting
+
+  # also consider overparamaterization to dataset
 
   # checkpointing, sampling + temperature etc...
   for t in range(n_epochs):
@@ -122,7 +131,8 @@ def train():
     loss = step(bx, by)
     print(f"epoch={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}")
 
-  nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
+    if t % 20 == 0:
+      nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
 
 def sample(prompt):
   d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
@@ -133,7 +143,7 @@ def sample(prompt):
   x = Tensor(enc.encode_ordinary(prompt), dtype=dtypes.uint16).unsqueeze(0)
 
   # TODO: temperature?
-  for _ in range(20):
+  for _ in range(50):
     logits = model(x)
     probs = logits.softmax()
     tok = probs.argmax(-1)[0, -1]
