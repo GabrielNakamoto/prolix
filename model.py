@@ -1,0 +1,121 @@
+# take ~4 of a decent Transformer decoder LM pre-trained from first principles
+# this is the science of the future...
+import numpy as np, tiktoken
+from tinygrad import Tensor, dtypes, TinyJit, Context
+import tinygrad.nn as nn
+from functools import partial
+
+# RoPE sin/cos positional embedding
+def _precompute_rope_thetas(seq_len, d_head, base=10000):
+  channel_range = Tensor.arange(0, d_head, 2)
+  inv_freq = 1.0 / (base ** (channel_range / d_head))
+  t = Tensor.arange(seq_len)
+  freqs = Tensor.einsum('i,j->ij', t, inv_freq)
+  cos, sin = freqs.cos(), freqs.sin()
+  # has to broadcast across transposed q/k
+  return cos[None, None, :, :], sin[None, None, :, :]
+
+def _apply_rotary_emb(x, cos, sin):
+  d = x.shape[3] // 2
+  # split into 2d then apply rotation matrix
+  x1, x2 = x[..., :d], x[..., d:]
+  y1 = x1 * cos     + x2 * sin
+  y2 = x1 * (-sin)  + x2 * cos
+  return y1.cat(y2, dim=3)
+
+class MultiHeadAttention:
+  def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_thetas):
+    self.d_head, self.n_kv_heads, self.n_q_heads = d_head, n_kv_heads, n_q_heads
+    self.proj_k = nn.Linear(d_model, d_head*n_kv_heads, bias=False)
+    self.proj_q = nn.Linear(d_model, d_head*n_q_heads, bias=False)
+    self.proj_v = nn.Linear(d_model, d_head*n_kv_heads, bias=False)
+    self.q_norm, self.k_norm = nn.RMSNorm(d_head), nn.RMSNorm(d_head)
+    self.rope_cos, self.rope_sin = rope_thetas
+    self.rope_cos.is_param = False
+    self.rope_sin.is_param = False
+
+  def __call__(self, x:Tensor):
+    B, S, _ = x.shape
+    q = self.proj_q(x).reshape(B, S, self.n_q_heads, self.d_head).transpose(1,2)
+    k = self.proj_k(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
+    v = self.proj_v(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
+
+    # truncate rope matrix to current seq len
+    cos, sin = self.rope_cos[:, :S], self.rope_sin[:, :S]
+    q, k = _apply_rotary_emb(q, cos, sin), _apply_rotary_emb(k, cos, sin)
+    q, k = self.q_norm(q), self.k_norm(k)
+
+    mask = Tensor.full((S, S), True).tril()
+
+    l = (q @ k.transpose(-2,-1)) / np.sqrt(self.d_head)
+    a = (l + mask.where(0.0, -np.inf)).softmax() @ v
+    return a.transpose(1,2).flatten(2)
+
+class TransformerBlock:
+  def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin):
+    self.attn_norm = nn.RMSNorm(d_model)
+    # d_ff = 4*d_model ~optimal
+    self.ffn_in = nn.Linear(d_model, d_model*4, bias=False)
+    self.ffn_out = nn.Linear(d_model*4, d_model, bias=False)
+    self.ffn_norm = nn.RMSNorm(d_model)
+    self.attn = MultiHeadAttention(d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin)
+
+  # TODO: SwiGLU/ReGLU, maybe ablate
+  def __call__(self, x:Tensor):
+    h = x + self.attn(self.attn_norm(x))
+    return h + self.ffn_out(self.ffn_in(self.ffn_norm(x)).relu())
+
+class Transformer:
+  def __init__(self, n_layers, vocab_size, d_model, ctx_len, d_head, n_kv_heads, n_q_heads):
+    self.embedding = Tensor.normal(vocab_size, d_model)
+    cos_sin = _precompute_rope_thetas(ctx_len, d_head)
+    self.layers = [TransformerBlock(d_model, d_head, n_kv_heads, n_q_heads, cos_sin) for _ in range(n_layers)]
+    self.out_proj = nn.Linear(d_model, vocab_size)
+
+  def __call__(self, x:Tensor):
+    x = self.embedding[x]
+    out = x.sequential(self.layers)
+    return self.out_proj(out).softmax()
+
+if __name__ == "__main__":
+  # heuristics:
+  # * d_model/d_head = n_heads (1:1)
+  # * d_model / n_layers ~ 100 (width/depth), may not be as applicable for a tiny model
+  d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
+  vocab_size, ctx_len = 0, 1024
+  model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
+  optim = nn.optim.AdamW(nn.state.get_parameters(model))
+
+  enc = tiktoken.get_encoding('gpt2')
+
+  # pre-training
+  flat = np.memmap("train.bin", dtype=np.uint16, mode='r')
+  T = ctx_len
+  train_data = np.lib.stride_tricks.as_strided(flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize))
+  # figure out heuristics/standard relaitonships between
+  # batch size and loss behaviour/quality
+  n_epochs, batch_size = 20, 64
+
+  def get_batch():
+    idx = np.random.randint(0, train_data.shape[0], batch_size)
+    return Tensor(train_data[idx, :-1]), Tensor(train_data[idx, 1:])
+
+  @TinyJit
+  @Context(TRAINING=1)
+  def step(bx:Tensor, by:Tensor):
+    optim.zero_grad()
+    loss = model(bx).sparse_categorical_crossentropy(by).backward()
+    optim.step()
+    return loss
+
+  # https://arxiv.org/abs/1608.03983
+  def cosine_decay(t, lr_min, lr_max, t_warmup, t_max):
+    return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos((t*np.pi) / t_max))
+  get_lr = partial(cosine_decay, lr_min=1e-5, lr_max=1e-3, t_warmup=5, t_max=20)
+
+  for t in range(n_epochs):
+    optim.lr.assign(get_lr(t))
+    bx, by = get_batch()
+    print(bx.shape, bx.numpy())
+    loss = step(bx, by)
+    print(f"epoch={t}, train loss: {loss.item():.4f}")
