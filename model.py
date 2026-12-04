@@ -1,6 +1,6 @@
 # take ~4 of a decent Transformer decoder LM pre-trained from first principles
 # this is the science of the future...
-import numpy as np, tiktoken, sys, wandb
+import numpy as np, tiktoken, sys, wandb, yaml
 from tinygrad import Tensor, dtypes, TinyJit, Context
 import tinygrad.nn as nn
 from functools import partial
@@ -81,27 +81,39 @@ enc = tiktoken.get_encoding('gpt2')
 
 # TODO: automate a huge script of automatic ablations that runs on server, sweep across
 # permutations of hyperparameters with wandb runs/serialize loss, lr, etc.. over time
-def train():
+def train(config):
+  vocab_size = enc.n_vocab
+  hp, tp = config['hyperparams'], config['training']
+  model = Transformer(
+    hp['n_layers'], vocab_size, hp['d_model'], tp['ctx_len'],
+    hp['d_head'], hp['n_heads'], hp['n_heads']
+  )
+  optim = nn.optim.AdamW(nn.state.get_parameters(model))
+
   # heuristics:
   # * d_model/d_head = n_heads (1:1)
   # * d_model / n_layers ~ 100 (width/depth), may not be as applicable for a tiny model
-  d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
-  vocab_size, ctx_len = enc.n_vocab, 512
-  model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
-  optim = nn.optim.AdamW(nn.state.get_parameters(model))
+  print(f"d_model/d_head={hp['d_model']/hp['d_head']:.2f}, n_heads={hp['n_heads']}")
+  print(f"d_model/n_layers={hp['d_model']/hp['n_layers']:.2f}")
 
-  # pre-training
+  # whats the size of the dataset? ~450million tokens at u16
+  # coverage = 100*16*512 = 819,200
+  # nowhere near overfitting yet, can reasonably do 10x more
   flat = np.memmap("train.bin", dtype=np.uint16, mode='r')
-  T = ctx_len
+  T = tp['ctx_len']
   train_data = np.lib.stride_tricks.as_strided(
     flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize)
   )
-  # figure out heuristics/standard relaitonships between
-  # batch size and loss behaviour/quality
-  n_epochs, batch_size = 100, 16
 
+  flat = np.memmap("valid.bin", dtype=np.uint16, mode='r')
+  valid_data = np.lib.stride_tricks.as_strided(
+    flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize)
+  )
+  vx, vy = Tensor(valid_data[:750, :-1], dtype=dtypes.uint16), Tensor(valid_data[:750, 1:], dtype=dtypes.uint16)
+
+  # TODO: figure out heuristics/standard relaitonships between batch size and loss behaviour/quality
   def get_batch():
-    idx = np.random.randint(0, train_data.shape[0], batch_size)
+    idx = np.random.randint(0, train_data.shape[0], tp['batch_size'])
     return Tensor(train_data[idx, :-1]), Tensor(train_data[idx, 1:])
 
   @TinyJit
@@ -113,31 +125,37 @@ def train():
     optim.step()
     return loss
 
-  # https://arxiv.org/abs/1608.03983
-  def cosine_decay(t, lr_min, lr_max, t_warmup, t_max):
+  def cosine_decay(t, lr_min, lr_max, t_warmup, t_max): # https://arxiv.org/abs/1608.03983
     return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos((t*np.pi) / t_max))
-  lr_min, lr_max = 1e-5, 1e-3
-  get_lr = partial(cosine_decay, lr_min=lr_min, lr_max=lr_max, t_warmup=20, t_max=n_epochs)
 
-  """
-  config = {"epochs":n_epochs, "lr_min":lr_min, "lr_max":lr_max}
-  run = wandb.init(project="", config=config)
-  """
+  get_lr = partial(cosine_decay,
+    lr_min=tp['lr_min'], lr_max=tp['lr_max'], t_warmup=tp['t_warmup'], t_max=tp['n_epochs']
+  )
 
-  # whats the size of the dataset? ~450million tokens at u16
-  # coverage = 100*16*512 = 819,200
-  # nowhere near overfitting yet, can reasonably do 10x more
+  # run = wandb.init(project="", config=config)
 
-  # TODO: validation loss
-  for t in range(n_epochs):
+  # Evaluate in batches: running the whole valid set at once materializes (n_seq * ctx_len * vocab) logits, i.e. hundreds of GB.
+  def evaluate():
+    batch_size = 4
+    total_loss, total_tokens = 0.0, 0
+    for i in range(0, vx.shape[0], batch_size):
+      bx, by = vx[i:i+batch_size], vy[i:i+batch_size]
+      logits = model(bx)
+      loss = logits.reshape(-1, logits.shape[-1]).sparse_categorical_crossentropy(by.flatten(), reduction='sum')
+      total_loss += loss.item()
+      total_tokens += by.shape[0] * by.shape[1]
+    return np.exp(total_loss / total_tokens)
+
+  for t in range(tp['n_epochs']):
     lr_t = get_lr(t)
     optim.lr.assign(lr_t)
     bx, by = get_batch()
     loss = step(bx, by)
-    print(f"epoch={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}")
 
-    if t % 20 == 0:
-      nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
+    perp = evaluate()
+    print(f"epoch={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}, valid_perplexity={perp:.3f}")
+
+    if t % tp['ckpt_steps'] == 0: nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
     # run.log({"loss":loss.float().item(), "lr_t":lr_t})
 
 def sample(prompt):
@@ -173,5 +191,8 @@ if __name__ == "__main__":
   if len(sys.argv) < 2:
     print(f"usage: {sys.argv[0]} train|<prompt>")
     exit(0)
-  if sys.argv[1] == 'train': train()
-  else: sample(sys.argv[1])
+  config = yaml.safe_load(open('config.yaml', 'r'))
+  if sys.argv[1] == 'train':
+    train(config)
+  else:
+    sample(sys.argv[1])
