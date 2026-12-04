@@ -1,6 +1,6 @@
 # take ~4 of a decent Transformer decoder LM pre-trained from first principles
 # this is the science of the future...
-import numpy as np, tiktoken, sys
+import numpy as np, tiktoken, sys, wandb
 from tinygrad import Tensor, dtypes, TinyJit, Context
 import tinygrad.nn as nn
 from functools import partial
@@ -116,14 +116,19 @@ def train():
   # https://arxiv.org/abs/1608.03983
   def cosine_decay(t, lr_min, lr_max, t_warmup, t_max):
     return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos((t*np.pi) / t_max))
-  get_lr = partial(cosine_decay, lr_min=1e-5, lr_max=1e-3, t_warmup=20, t_max=n_epochs)
+  lr_min, lr_max = 1e-5, 1e-3
+  get_lr = partial(cosine_decay, lr_min=lr_min, lr_max=lr_max, t_warmup=20, t_max=n_epochs)
 
-  # think about batch size * epochs and relate to roughly how much of the training distribution
-  # it sees at each point etc... overfitting
+  """
+  config = {"epochs":n_epochs, "lr_min":lr_min, "lr_max":lr_max}
+  run = wandb.init(project="", config=config)
+  """
 
-  # also consider overparamaterization to dataset
+  # whats the size of the dataset? ~450million tokens at u16
+  # coverage = 100*16*512 = 819,200
+  # nowhere near overfitting yet, can reasonably do 10x more
 
-  # checkpointing, sampling + temperature etc...
+  # TODO: validation loss
   for t in range(n_epochs):
     lr_t = get_lr(t)
     optim.lr.assign(lr_t)
@@ -133,6 +138,7 @@ def train():
 
     if t % 20 == 0:
       nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
+    # run.log({"loss":loss.float().item(), "lr_t":lr_t})
 
 def sample(prompt):
   d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
@@ -140,17 +146,28 @@ def sample(prompt):
   model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
   nn.state.load_state_dict(model, nn.state.safe_load("model.safetensor"))
 
-  x = Tensor(enc.encode_ordinary(prompt), dtype=dtypes.uint16).unsqueeze(0)
+  # overparamaterization to dataset:
+  # # parameters =
+  # dataset ~450m * 2 bytes = 500m bytes
+  total_params = sum(p.numel() for p in nn.state.get_parameters(model))
+  print(f"# params: {total_params/1e6:.1f}M, bytes @ bf16: {2*total_params/1e6:.1f}mb")
 
-  # TODO: temperature?
+  # learn more about this, seems interesting
+  # different ranges for different tasks
+  # adjusts how unlikely/flat the distribution becomes by dividing logits
+  # ex. can encourage creative writing by giving unlikely choices more weight
+  temperature = 0.6
+
+  ids = enc.encode_ordinary(prompt)
+  # TODO: learn/play with different sampling techniques
+  # greedy, temperature, top-k, more etc... run ablations
   for _ in range(50):
-    logits = model(x)
-    probs = logits.softmax()
-    tok = probs.argmax(-1)[0, -1]
-    prompt += enc.decode([tok.item()])
-    x = Tensor(enc.encode_ordinary(prompt), dtype=dtypes.uint16).unsqueeze(0)
+    x = Tensor(ids, dtype=dtypes.uint16).unsqueeze(0)
+    logits = model(x)[0, -1] / temperature
+    p = logits.float().softmax().numpy()
+    ids.append(int(np.random.choice(range(p.shape[0]), p=p)))
 
-    print(prompt)
+    print(enc.decode(ids))
 
 if __name__ == "__main__":
   if len(sys.argv) < 2:
