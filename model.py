@@ -67,7 +67,7 @@ class TransformerBlock:
 
 class Transformer:
   def __init__(self, n_layers, vocab_size, d_model, ctx_len, d_head, n_kv_heads, n_q_heads):
-    self.embedding = Tensor.normal(vocab_size, d_model)
+    self.embedding = Tensor.normal(vocab_size, d_model, std=2e-2)
     cos_sin = _precompute_rope_thetas(ctx_len, d_head)
     self.layers = [TransformerBlock(d_model, d_head, n_kv_heads, n_q_heads, cos_sin) for _ in range(n_layers)]
     self.out_proj = nn.Linear(d_model, vocab_size)
@@ -105,11 +105,11 @@ def train(config):
     flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize)
   )
 
+  """
   flat = np.memmap("valid.bin", dtype=np.uint16, mode='r')
-  valid_data = np.lib.stride_tricks.as_strided(
-    flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize)
-  )
+  valid_data = np.lib.stride_tricks.as_strided( flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize))
   vx, vy = Tensor(valid_data[:750, :-1], dtype=dtypes.uint16), Tensor(valid_data[:750, 1:], dtype=dtypes.uint16)
+  """
 
   # TODO: figure out heuristics/standard relaitonships between batch size and loss behaviour/quality
   def get_batch():
@@ -134,18 +134,6 @@ def train(config):
 
   # run = wandb.init(project="", config=config)
 
-  # Evaluate in batches: running the whole valid set at once materializes (n_seq * ctx_len * vocab) logits, i.e. hundreds of GB.
-  def evaluate():
-    batch_size = 4
-    total_loss, total_tokens = 0.0, 0
-    for i in range(0, vx.shape[0], batch_size):
-      bx, by = vx[i:i+batch_size], vy[i:i+batch_size]
-      logits = model(bx)
-      loss = logits.reshape(-1, logits.shape[-1]).sparse_categorical_crossentropy(by.flatten(), reduction='sum')
-      total_loss += loss.item()
-      total_tokens += by.shape[0] * by.shape[1]
-    return np.exp(total_loss / total_tokens)
-
   for t in range(tp['n_epochs']):
     lr_t = get_lr(t)
     optim.lr.assign(lr_t)
@@ -153,7 +141,7 @@ def train(config):
     loss = step(bx, by)
 
     perp = evaluate()
-    print(f"epoch={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}, valid_perplexity={perp:.3f}")
+    print(f"epoch={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}")
 
     if t % tp['ckpt_steps'] == 0: nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
     # run.log({"loss":loss.float().item(), "lr_t":lr_t})
