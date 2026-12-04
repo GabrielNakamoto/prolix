@@ -1,6 +1,6 @@
 # take ~4 of a decent Transformer decoder LM pre-trained from first principles
 # this is the science of the future...
-import numpy as np, tiktoken
+import numpy as np, tiktoken, sys
 from tinygrad import Tensor, dtypes, TinyJit, Context
 import tinygrad.nn as nn
 from functools import partial
@@ -41,7 +41,7 @@ class MultiHeadAttention:
     v = self.proj_v(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
 
     # truncate rope matrix to current seq len
-    cos, sin = self.rope_cos[:, :S], self.rope_sin[:, :S]
+    cos, sin = self.rope_cos[..., :S, :], self.rope_sin[..., :S, :]
     q, k = _apply_rotary_emb(q, cos, sin), _apply_rotary_emb(k, cos, sin)
     q, k = self.q_norm(q), self.k_norm(k)
 
@@ -75,18 +75,18 @@ class Transformer:
   def __call__(self, x:Tensor):
     x = self.embedding[x]
     out = x.sequential(self.layers)
-    return self.out_proj(out).softmax()
+    return self.out_proj(out)
 
-if __name__ == "__main__":
+enc = tiktoken.get_encoding('gpt2')
+
+def train():
   # heuristics:
   # * d_model/d_head = n_heads (1:1)
   # * d_model / n_layers ~ 100 (width/depth), may not be as applicable for a tiny model
   d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
-  vocab_size, ctx_len = 0, 1024
+  vocab_size, ctx_len = enc.n_vocab, 512
   model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
   optim = nn.optim.AdamW(nn.state.get_parameters(model))
-
-  enc = tiktoken.get_encoding('gpt2')
 
   # pre-training
   flat = np.memmap("train.bin", dtype=np.uint16, mode='r')
@@ -94,7 +94,7 @@ if __name__ == "__main__":
   train_data = np.lib.stride_tricks.as_strided(flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize))
   # figure out heuristics/standard relaitonships between
   # batch size and loss behaviour/quality
-  n_epochs, batch_size = 20, 64
+  n_epochs, batch_size = 20, 8
 
   def get_batch():
     idx = np.random.randint(0, train_data.shape[0], batch_size)
@@ -104,6 +104,7 @@ if __name__ == "__main__":
   @Context(TRAINING=1)
   def step(bx:Tensor, by:Tensor):
     optim.zero_grad()
+    # whats the difference between normal and sparse again?, sparse doesnt need one hot encoded I think
     loss = model(bx).sparse_categorical_crossentropy(by).backward()
     optim.step()
     return loss
@@ -113,9 +114,37 @@ if __name__ == "__main__":
     return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos((t*np.pi) / t_max))
   get_lr = partial(cosine_decay, lr_min=1e-5, lr_max=1e-3, t_warmup=5, t_max=20)
 
+  # checkpointing, sampling + temperature etc...
   for t in range(n_epochs):
-    optim.lr.assign(get_lr(t))
+    lr_t = get_lr(t)
+    optim.lr.assign(lr_t)
     bx, by = get_batch()
-    print(bx.shape, bx.numpy())
     loss = step(bx, by)
-    print(f"epoch={t}, train loss: {loss.item():.4f}")
+    print(f"epoch={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}")
+
+  nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
+
+def sample(prompt):
+  d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
+  vocab_size, ctx_len = enc.n_vocab, 512
+  model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
+  nn.state.load_state_dict(model, nn.state.safe_load("model.safetensor"))
+
+  x = Tensor(enc.encode_ordinary(prompt), dtype=dtypes.uint16).unsqueeze(0)
+
+  # TODO: temperature?
+  for _ in range(20):
+    logits = model(x)
+    probs = logits.softmax()
+    tok = probs.argmax(-1)[0, -1]
+    prompt += enc.decode([tok.item()])
+    x = Tensor(enc.encode_ordinary(prompt), dtype=dtypes.uint16).unsqueeze(0)
+
+    print(prompt)
+
+if __name__ == "__main__":
+  if len(sys.argv) < 2:
+    print(f"usage: {sys.argv[0]} train|<prompt>")
+    exit(0)
+  if sys.argv[1] == 'train': train()
+  else: sample(sys.argv[1])
