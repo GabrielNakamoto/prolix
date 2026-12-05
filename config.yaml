@@ -5,19 +5,8 @@ hyperparams:
   n_layers: 6
 training:
   ctx_len: 512
-  # dont conflate epochs w/ steps!
-  # epoch is when the ENTIRE training distribution has 'effectively'
-  # been covered (stochastic batches so some samples likely never get seen)
-  # we have
-  # ~132m train tokens
-  # ~1.8m valid tokens
-  # with batch size 16 and ctx len 512 1 epoch is:
-  # 132,000,000 / (512 * 16) = 16113 steps
-  # 4000
-  # try for 1-2 epochs?
-  n_steps: 4000
+  n_epochs: 2
   batch_size: 64
   lr_min: 1.0e-4
-  lr_max: 1.0e-3
-  t_warmup: 150 # little < 5%
-  ckpt_steps: 250
+  lr_max: 2.0e-3
+  valid_steps: 5

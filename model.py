@@ -81,7 +81,7 @@ enc = tiktoken.get_encoding('gpt2')
 
 # TODO: automate a huge script of automatic ablations that runs on server, sweep across
 # permutations of hyperparameters with wandb runs/serialize loss, lr, etc.. over time
-def train(config):
+def train(config, logging=False):
   vocab_size = enc.n_vocab
   hp, tp = config['hyperparams'], config['training']
   model = Transformer(
@@ -89,14 +89,6 @@ def train(config):
     hp['d_head'], hp['n_heads'], hp['n_heads']
   )
   optim = nn.optim.AdamW(nn.state.get_parameters(model))
-
-  # heuristics:
-  # * d_model/d_head = n_heads (1:1)
-  # * d_model / n_layers ~ 100 (width/depth), may not be as applicable for a tiny model
-  print(f"d_model/d_head={hp['d_model']/hp['d_head']:.2f}, n_heads={hp['n_heads']}")
-  print(f"d_model/n_layers={hp['d_model']/hp['n_layers']:.2f}")
-  # print num epochs
-  # TODO: wandb for csc3 run
 
   # whats the size of the dataset? ~450million tokens at u16
   # coverage = 100*16*512 = 819,200
@@ -107,11 +99,11 @@ def train(config):
     flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize)
   )
 
-  """
+  # start with ~100k tokens every 100 steps
   flat = np.memmap("valid.bin", dtype=np.uint16, mode='r')
   valid_data = np.lib.stride_tricks.as_strided( flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize))
-  vx, vy = Tensor(valid_data[:750, :-1], dtype=dtypes.uint16), Tensor(valid_data[:750, 1:], dtype=dtypes.uint16)
-  """
+  valid_data = valid_data[:int(1e5//T)]
+  vx, vy = Tensor(valid_data[:, :-1], dtype=dtypes.uint16), Tensor(valid_data[:, 1:], dtype=dtypes.uint16)
 
   # TODO: figure out heuristics/standard relaitonships between batch size and loss behaviour/quality
   def get_batch():
@@ -122,31 +114,41 @@ def train(config):
   @Context(TRAINING=1)
   def step(bx:Tensor, by:Tensor):
     optim.zero_grad()
-    # whats the difference between normal and sparse again?, sparse doesnt need one hot encoded I think
     loss = model(bx).sparse_categorical_crossentropy(by).backward()
     optim.step()
     return loss
 
-  def cosine_decay(t, lr_min, lr_max, t_warmup, t_max): # https://arxiv.org/abs/1608.03983
+  # @TinyJit
+  def batch_eval(x,y): return model(x).sparse_categorical_crossentropy(y).sum(-1)
+  def evaluate():
+    total, B = 0, 16
+    for i in range(valid_data.shape[0] // 16):
+      x,y = vx[i*16:(i+1)*16], vy[i*16:(i+1)*16]
+      total += batch_eval(x,y).item()
+    return total / 1e5
+
+  n_steps = int((tp['n_epochs'] * flat.size) // (tp['batch_size'] * tp['ctx_len']))
+
+  def cosine_decay(t, lr_min, lr_max, t_max): # https://arxiv.org/abs/1608.03983
     return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos((t*np.pi) / t_max))
+  get_lr = partial(cosine_decay, lr_min=tp['lr_min'], lr_max=tp['lr_max'], t_max=n_steps)
 
-  get_lr = partial(cosine_decay,
-    lr_min=tp['lr_min'], lr_max=tp['lr_max'], t_warmup=tp['t_warmup'], t_max=tp['n_steps']
-  )
-
-  run = wandb.init(project="prolix", config=config)
-
-  for t in range(tp['n_steps']):
+  if logging: run = wandb.init(project="prolix", config=config)
+  valid = 0
+  for t in range(n_steps):
     lr_t = get_lr(t)
     optim.lr.assign(lr_t)
     bx, by = get_batch()
     loss = step(bx, by)
 
-    epochs = flat.size / (tp['batch_size'] * tp['ctx_len'] * t)
-    print(f"epochs={epochs}, step={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}")
+    if t > 0 and t % tp['valid_steps'] == 0: valid = evaluate()
 
-    if t % tp['ckpt_steps'] == 0: nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
-    run.log({"loss":loss.float().item(), "lr_t":lr_t})
+    print(f"step={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.6f}, valid_loss={valid:.4f}")
+
+    if logging:
+      run.log({"loss":loss.float().item(), "lr_t":lr_t, "valid_nll":valid})
+
+  nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
 
 def sample(prompt):
   d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
@@ -154,14 +156,11 @@ def sample(prompt):
   model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
   nn.state.load_state_dict(model, nn.state.safe_load("model.safetensor"))
 
-  # overparamaterization to dataset:
-  # # parameters =
-  # dataset ~450m * 2 bytes = 500m bytes
+  # overparamaterization to dataset?
   total_params = sum(p.numel() for p in nn.state.get_parameters(model))
   print(f"# params: {total_params/1e6:.1f}M, bytes @ bf16: {2*total_params/1e6:.1f}mb")
 
-  # learn more about this, seems interesting
-  # different ranges for different tasks
+  # learn more about this, seems interesting; different ranges for different tasks
   # adjusts how unlikely/flat the distribution becomes by dividing logits
   # ex. can encourage creative writing by giving unlikely choices more weight
   temperature = 0.6
@@ -183,6 +182,6 @@ if __name__ == "__main__":
     exit(0)
   config = yaml.safe_load(open('config.yaml', 'r'))
   if sys.argv[1] == 'train':
-    train(config)
+    train(config, len(sys.argv) > 2)
   else:
     sample(sys.argv[1])
