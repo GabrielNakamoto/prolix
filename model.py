@@ -134,7 +134,7 @@ def train(config):
     lr_min=tp['lr_min'], lr_max=tp['lr_max'], t_warmup=tp['t_warmup'], t_max=tp['n_steps']
   )
 
-  # run = wandb.init(project="", config=config)
+  run = wandb.init(project="prolix", config=config)
 
   for t in range(tp['n_steps']):
     lr_t = get_lr(t)
@@ -142,10 +142,11 @@ def train(config):
     bx, by = get_batch()
     loss = step(bx, by)
 
-    print(f"epoch={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}")
+    epochs = flat.size / (tp['batch_size'] * tp['ctx_len'] * t)
+    print(f"epochs={epochs}, step={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}")
 
     if t % tp['ckpt_steps'] == 0: nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
-    # run.log({"loss":loss.float().item(), "lr_t":lr_t})
+    run.log({"loss":loss.float().item(), "lr_t":lr_t})
 
 def sample(prompt):
   d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
