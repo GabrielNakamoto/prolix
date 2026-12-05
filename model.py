@@ -95,6 +95,8 @@ def train(config):
   # * d_model / n_layers ~ 100 (width/depth), may not be as applicable for a tiny model
   print(f"d_model/d_head={hp['d_model']/hp['d_head']:.2f}, n_heads={hp['n_heads']}")
   print(f"d_model/n_layers={hp['d_model']/hp['n_layers']:.2f}")
+  # print num epochs
+  # TODO: wandb for csc3 run
 
   # whats the size of the dataset? ~450million tokens at u16
   # coverage = 100*16*512 = 819,200
@@ -129,18 +131,17 @@ def train(config):
     return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos((t*np.pi) / t_max))
 
   get_lr = partial(cosine_decay,
-    lr_min=tp['lr_min'], lr_max=tp['lr_max'], t_warmup=tp['t_warmup'], t_max=tp['n_epochs']
+    lr_min=tp['lr_min'], lr_max=tp['lr_max'], t_warmup=tp['t_warmup'], t_max=tp['n_steps']
   )
 
   # run = wandb.init(project="", config=config)
 
-  for t in range(tp['n_epochs']):
+  for t in range(tp['n_steps']):
     lr_t = get_lr(t)
     optim.lr.assign(lr_t)
     bx, by = get_batch()
     loss = step(bx, by)
 
-    perp = evaluate()
     print(f"epoch={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.4f}")
 
     if t % tp['ckpt_steps'] == 0: nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
