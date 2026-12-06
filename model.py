@@ -1,6 +1,6 @@
 # take ~4 of a decent Transformer decoder LM pre-trained from first principles
 # this is the science of the future...
-import numpy as np, tiktoken, sys, wandb, yaml
+import numpy as np, sys, wandb, yaml
 from tinygrad import Tensor, dtypes, TinyJit, Context
 import tinygrad.nn as nn
 from functools import partial
@@ -33,6 +33,7 @@ class MultiHeadAttention:
     self.rope_cos, self.rope_sin = rope_thetas
     self.rope_cos.is_param = False
     self.rope_sin.is_param = False
+    self.proj_o = nn.Linear(d_model, d_model)
 
   def __call__(self, x:Tensor):
     B, S, _ = x.shape
@@ -49,7 +50,8 @@ class MultiHeadAttention:
 
     l = (q @ k.transpose(-2,-1)) / np.sqrt(self.d_head)
     a = (l + mask.where(0.0, -np.inf)).softmax() @ v
-    return a.transpose(1,2).flatten(2)
+    o = a.transpose(1,2).flatten(2)
+    return self.proj_o(o)
 
 class TransformerBlock:
   def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin):
@@ -76,112 +78,3 @@ class Transformer:
     x = self.embedding[x]
     out = x.sequential(self.layers)
     return self.out_proj(out)
-
-enc = tiktoken.get_encoding('gpt2')
-
-# TODO: automate a huge script of automatic ablations that runs on server, sweep across
-# permutations of hyperparameters with wandb runs/serialize loss, lr, etc.. over time
-def train(config, logging=False):
-  vocab_size = enc.n_vocab
-  hp, tp = config['hyperparams'], config['training']
-  model = Transformer(
-    hp['n_layers'], vocab_size, hp['d_model'], tp['ctx_len'],
-    hp['d_head'], hp['n_heads'], hp['n_heads']
-  )
-  optim = nn.optim.AdamW(nn.state.get_parameters(model))
-
-  # whats the size of the dataset? ~450million tokens at u16
-  # coverage = 100*16*512 = 819,200
-  # nowhere near overfitting yet, can reasonably do 10x more
-  flat = np.memmap("train.bin", dtype=np.uint16, mode='r')
-  T = tp['ctx_len']
-  train_data = np.lib.stride_tricks.as_strided(
-    flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize)
-  )
-
-  # start with ~100k tokens every 100 steps
-  flat = np.memmap("valid.bin", dtype=np.uint16, mode='r')
-  valid_data = np.lib.stride_tricks.as_strided( flat, shape=((flat.shape[0]//T), T + 1), strides=(T * flat.itemsize, flat.itemsize))
-  valid_data = valid_data[:int(1e5//T)]
-  vx, vy = Tensor(valid_data[:, :-1], dtype=dtypes.uint16), Tensor(valid_data[:, 1:], dtype=dtypes.uint16)
-
-  # TODO: figure out heuristics/standard relaitonships between batch size and loss behaviour/quality
-  def get_batch():
-    idx = np.random.randint(0, train_data.shape[0], tp['batch_size'])
-    return Tensor(train_data[idx, :-1]), Tensor(train_data[idx, 1:])
-
-  @TinyJit
-  @Context(TRAINING=1)
-  def step(bx:Tensor, by:Tensor):
-    optim.zero_grad()
-    loss = model(bx).sparse_categorical_crossentropy(by).backward()
-    optim.step()
-    return loss
-
-  # @TinyJit
-  def batch_eval(x,y): return model(x).sparse_categorical_crossentropy(y).sum(-1)
-  def evaluate():
-    total, B = 0, 16
-    for i in range(valid_data.shape[0] // 16):
-      x,y = vx[i*16:(i+1)*16], vy[i*16:(i+1)*16]
-      total += batch_eval(x,y).item()
-    return total / 1e5
-
-  n_steps = int((tp['n_epochs'] * flat.size) // (tp['batch_size'] * tp['ctx_len']))
-
-  def cosine_decay(t, lr_min, lr_max, t_max): # https://arxiv.org/abs/1608.03983
-    return lr_min + 0.5 * (lr_max - lr_min) * (1 + np.cos((t*np.pi) / t_max))
-  get_lr = partial(cosine_decay, lr_min=tp['lr_min'], lr_max=tp['lr_max'], t_max=n_steps)
-
-  if logging: run = wandb.init(project="prolix", config=config)
-  valid = 0
-  for t in range(n_steps):
-    lr_t = get_lr(t)
-    optim.lr.assign(lr_t)
-    bx, by = get_batch()
-    loss = step(bx, by)
-
-    if t > 0 and t % tp['valid_steps'] == 0: valid = evaluate()
-
-    print(f"step={t}, train loss: {loss.float().item():.4f}, lr={lr_t:.6f}, valid_loss={valid:.4f}")
-
-    if logging:
-      run.log({"loss":loss.float().item(), "lr_t":lr_t, "valid_nll":valid})
-
-  nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
-
-def sample(prompt):
-  d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
-  vocab_size, ctx_len = enc.n_vocab, 512
-  model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
-  nn.state.load_state_dict(model, nn.state.safe_load("model.safetensor"))
-
-  # overparamaterization to dataset?
-  total_params = sum(p.numel() for p in nn.state.get_parameters(model))
-  print(f"# params: {total_params/1e6:.1f}M, bytes @ bf16: {2*total_params/1e6:.1f}mb")
-
-  # learn more about this, seems interesting; different ranges for different tasks
-  # adjusts how unlikely/flat the distribution becomes by dividing logits
-  # ex. can encourage creative writing by giving unlikely choices more weight
-  temperature = 0.6
-
-  ids = enc.encode_ordinary(prompt)
-  # TODO: learn/play with different sampling techniques
-  # greedy, temperature, top-k, more etc... run ablations
-  for _ in range(50):
-    x = Tensor(ids, dtype=dtypes.uint16).unsqueeze(0)
-    logits = model(x)[0, -1] / temperature
-    p = logits.float().softmax().numpy()
-    ids.append(int(np.random.choice(range(p.shape[0]), p=p)))
-
-    print(enc.decode(ids))
-
-if __name__ == "__main__":
-  if len(sys.argv) < 2:
-    print(f"usage: {sys.argv[0]} train|<prompt>")
-    exit(0)
-  config = yaml.safe_load(open('config.yaml', 'r'))
-  if sys.argv[1] == 'train':
-    train(config, len(sys.argv) > 2)
-  else:
-    sample(sys.argv[1])
