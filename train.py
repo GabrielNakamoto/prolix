@@ -52,7 +52,7 @@ def train():
     for i in range(valid_data.shape[0] // 16):
       x,y = vx[i*16:(i+1)*16], vy[i*16:(i+1)*16]
       total += batch_eval(x,y).item()
-    return total / 1e5
+    return total / (valid_data.shape[0] // 16)
 
   n_steps = int((tp['n_epochs'] * flat.size) // (tp['batch_size'] * tp['ctx_len']))
 

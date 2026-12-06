@@ -41,10 +41,9 @@ class MultiHeadAttention:
     k = self.proj_k(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
     v = self.proj_v(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
 
-    # truncate rope matrix to current seq len
+    q, k = self.q_norm(q), self.k_norm(k)
     cos, sin = self.rope_cos[..., :S, :], self.rope_sin[..., :S, :]
     q, k = _apply_rotary_emb(q, cos, sin), _apply_rotary_emb(k, cos, sin)
-    q, k = self.q_norm(q), self.k_norm(k)
 
     mask = Tensor.full((S, S), True).tril()
 
@@ -73,6 +72,8 @@ class Transformer:
     cos_sin = _precompute_rope_thetas(ctx_len, d_head)
     self.layers = [TransformerBlock(d_model, d_head, n_kv_heads, n_q_heads, cos_sin) for _ in range(n_layers)]
     self.out_proj = nn.Linear(d_model, vocab_size)
+    # tie equivalent shape embedding matrics, drops ~25.7m params
+    self.out_proj.weight = self.embedding
 
   def __call__(self, x:Tensor):
     x = self.embedding[x]

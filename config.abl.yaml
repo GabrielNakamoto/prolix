@@ -1,0 +1,17 @@
+# Main ablation corpus: ClimbMix 4 shuffle shards (GPT-2 BPE, ~240M tokens)
+# Activate data with: ./use_data.sh abl
+# Run with: cp config.abl.yaml config.yaml   (train.py reads config.yaml)
+hyperparams:
+  d_model: 512
+  d_head: 128
+  n_heads: 4
+  n_layers: 6
+training:
+  ctx_len: 512
+  n_epochs: 1
+  batch_size: 128
+  lr_min: 2.0e-5
+  lr_max: 1.0e-3
+  warmup_steps: 75
+  ckpt_steps: 100
+  valid_steps: 50

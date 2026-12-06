@@ -7,8 +7,8 @@ training:
   ctx_len: 512
   n_epochs: 2
   batch_size: 128
-  lr_min: 1.0e-5
-  lr_max: 2.0e-3
+  lr_min: 2.0e-5
+  lr_max: 1.0e-3
   warmup_steps: 75
   ckpt_steps: 100
   valid_steps: 50
