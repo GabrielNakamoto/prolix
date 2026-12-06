@@ -1,2 +1,6 @@
 train.bin filter=lfs diff=lfs merge=lfs -text
 valid.bin filter=lfs diff=lfs merge=lfs -text
+tinystories/valid.bin filter=lfs diff=lfs merge=lfs -text
+climbmix/train.bin filter=lfs diff=lfs merge=lfs -text
+climbmix/valid.bin filter=lfs diff=lfs merge=lfs -text
+tinystories/train.bin filter=lfs diff=lfs merge=lfs -text
