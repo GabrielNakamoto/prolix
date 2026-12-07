@@ -43,7 +43,7 @@ def train(args):
     total, B = 0, 16
     for i in range(valid_data.shape[0] // 16):
       x,y = vx[i*16:(i+1)*16], vy[i*16:(i+1)*16]
-      total += batch_eval(x,y).item()
+      total += batch_eval(x,y).float().item()
     return total / (valid_data.shape[0] // 16)
 
   n_steps = int((tp['n_epochs'] * flat.size) // (tp['batch_size'] * tp['ctx_len']))
@@ -76,6 +76,6 @@ def train(args):
 if __name__ == "__main__":
   parser = argparse.ArgumentParser(prog='train')
   parser.add_argument('-d', '--dataset', default='tinystories')
-  parser.add_argument('-l', '--log', default=False)
+  parser.add_argument('--log', action=argparse.BooleanOptionalAction, default=False)
   args = parser.parse_args()
   train(args)

@@ -11,21 +11,19 @@ def sample(prompt):
   model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
   nn.state.load_state_dict(model, nn.state.safe_load("model.safetensor"))
 
-  # overparamaterization to dataset?
-  total_params = sum(p.numel() for p in nn.state.get_parameters(model))
-  print(f"# params: {total_params/1e6:.1f}M, bytes @ bf16: {2*total_params/1e6:.1f}mb")
+  # total_params = sum(p.numel() for p in nn.state.get_parameters(model))
+  # print(f"# params: {total_params/1e6:.1f}M, bytes @ bf16: {2*total_params/1e6:.1f}mb")
 
   temperature, k = 1.0, 40
 
   ids = enc.encode_ordinary(prompt)
-  # TODO: learn/play with different sampling techniques
-  # greedy, temperature, top-k, more etc... run ablations
   for _ in range(50):
     x = Tensor(ids, dtype=dtypes.uint16).unsqueeze(0)
     logits = model(x)[0, -1] / temperature
-    p = logits.float().softmax().topk(k).numpy()
-    ids.append(int(np.random.choice(range(p.shape[0]), p=p)))
-
+    # tok-k before softmax so no need to renormalize
+    vals,idx = logits.float().topk(k)
+    p = vals.softmax().numpy()
+    ids.append(idx.numpy()[np.random.choice(range(p.shape[0]), p=p)])
     print(enc.decode(ids))
 
 if __name__ == "__main__":

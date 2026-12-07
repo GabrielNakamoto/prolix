@@ -23,6 +23,7 @@ def _apply_rotary_emb(x, cos, sin):
   y2 = x1 * (-sin)  + x2 * cos
   return y1.cat(y2, dim=3)
 
+# **** Attention Mechanisms ****
 class MultiHeadAttention:
   def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_thetas):
     self.d_head, self.n_kv_heads, self.n_q_heads = d_head, n_kv_heads, n_q_heads
@@ -52,16 +53,31 @@ class MultiHeadAttention:
     o = a.transpose(1,2).flatten(2)
     return self.proj_o(o)
 
+# **** FeedForward Blocks ****
+class SwiGLU:
+  def __init__(self, d_model, d_ff):
+    self.proj_in = nn.Linear(d_model, d_ff)
+    self.proj_gate = nn.Linear(d_model, d_ff)
+    self.proj_out = nn.Linear(d_ff, d_model)
+
+  def __call__(self, x: Tensor):
+    h = self.proj_gate(x) * self.proj_in(x).silu()
+    return self.proj_out(h)
+
+class FFN:
+  def __init__(self, d_model, d_ff):
+    self.proj_in = nn.Linear(d_model, d_ff)
+    self.proj_out = nn.Linear(d_ff, d_model)
+  def __call__(self, x:Tensor): return self.proj_out(self.proj_in(x).relu())
+
 class TransformerBlock:
   def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin):
     self.attn_norm = nn.RMSNorm(d_model)
-    # d_ff = 4*d_model ~optimal
     self.ffn_in = nn.Linear(d_model, d_model*4, bias=False)
     self.ffn_out = nn.Linear(d_model*4, d_model, bias=False)
     self.ffn_norm = nn.RMSNorm(d_model)
     self.attn = MultiHeadAttention(d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin)
 
-  # TODO: SwiGLU/ReGLU, maybe ablate
   def __call__(self, x:Tensor):
     h = x + self.attn(self.attn_norm(x))
     return h + self.ffn_out(self.ffn_in(self.ffn_norm(x)).relu())
