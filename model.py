@@ -35,12 +35,20 @@ class MultiHeadAttention:
     self.rope_cos.is_param = False
     self.rope_sin.is_param = False
     self.proj_o = nn.Linear(d_model, d_model)
+    self.k_cache, self.v_cache = None, None
 
   def __call__(self, x:Tensor):
     B, S, _ = x.shape
     q = self.proj_q(x).reshape(B, S, self.n_q_heads, self.d_head).transpose(1,2)
     k = self.proj_k(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
     v = self.proj_v(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
+
+    if self.k_cache is None:
+      self.k_cache, self.v_cache = k.detach(), v.detach()
+    else:
+      self.k_cache, self.v_cache = self.k_cache.cat(k, dim=2), self.v_cache.cat(v, dim=2)
+
+    k, v = self.k_cache, self.v_cache
 
     q, k = self.q_norm(q), self.k_norm(k)
     cos, sin = self.rope_cos[..., :S, :], self.rope_sin[..., :S, :]
@@ -56,6 +64,7 @@ class MultiHeadAttention:
 # **** FeedForward Blocks ****
 class SwiGLU:
   def __init__(self, d_model, d_ff):
+    # d_ff = int(2./3 * d_ff) # same # params as vanilla FFN
     self.proj_in = nn.Linear(d_model, d_ff)
     self.proj_gate = nn.Linear(d_model, d_ff)
     self.proj_out = nn.Linear(d_ff, d_model)
@@ -73,14 +82,13 @@ class FFN:
 class TransformerBlock:
   def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin):
     self.attn_norm = nn.RMSNorm(d_model)
-    self.ffn_in = nn.Linear(d_model, d_model*4, bias=False)
-    self.ffn_out = nn.Linear(d_model*4, d_model, bias=False)
+    self.ffn = SwiGLU(d_model, d_model*4)
     self.ffn_norm = nn.RMSNorm(d_model)
     self.attn = MultiHeadAttention(d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin)
 
   def __call__(self, x:Tensor):
     h = x + self.attn(self.attn_norm(x))
-    return h + self.ffn_out(self.ffn_in(self.ffn_norm(x)).relu())
+    return h + self.ffn(self.ffn_norm(x))
 
 class Transformer:
   def __init__(self, n_layers, vocab_size, d_model, ctx_len, d_head, n_kv_heads, n_q_heads):
@@ -91,7 +99,15 @@ class Transformer:
     # tie equivalent shape embedding matrics, drops ~25.7m params
     self.out_proj.weight = self.embedding
 
-  def __call__(self, x:Tensor):
+  def __call__(self, x:Tensor, temp, k):
     x = self.embedding[x]
     out = x.sequential(self.layers)
-    return self.out_proj(out)
+    logits = self.out_proj(out) # un-embed from residual stream
+    logits = logits[0,-1] # latest token + un-batch
+    return _sample(logits, temp, k)
+
+# top-k + temperatiure
+def _sample(logits, temp, k):
+  probs = (logits.float() / temp).softmax()
+  vals, idx = probs.topk(k)
+  return idx[vals.multinomial()]

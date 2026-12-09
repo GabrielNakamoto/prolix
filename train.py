@@ -38,7 +38,7 @@ def train(args):
     return loss
 
   # @TinyJit
-  def batch_eval(x,y): return model(x).sparse_categorical_crossentropy(y)
+  def batch_eval(x,y): return model(x).sparse_categorical_crossentropy(y, reduction='none').float().mean()
   def evaluate():
     total, B = 0, 16
     for i in range(valid_data.shape[0] // 16):
@@ -47,11 +47,12 @@ def train(args):
     return total / (valid_data.shape[0] // 16)
 
   n_steps = int((tp['n_epochs'] * flat.size) // (tp['batch_size'] * tp['ctx_len']))
+  warmup_steps = int(n_steps * tp['warmup_factor'])
 
   def cosine_decay(t):
-    if t < tp['warmup_steps']: return tp['lr_max'] * (t + 1) / tp['warmup_steps']
+    if t < warmup_steps: return tp['lr_max'] * (t + 1) / warmup_steps
     else:
-      tau = (t - tp['warmup_steps']) / (n_steps - tp['warmup_steps'])
+      tau = (t - warmup_steps) / (n_steps - warmup_steps)
       return tp['lr_min'] + 0.5 * (tp['lr_max'] - tp['lr_min'])*(1.0 + np.cos(np.pi * tau))
 
   if args.log: run = wandb.init(project="prolix", config=config)

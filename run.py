@@ -1,33 +1,29 @@
 from model import Transformer
-import numpy as np
+import numpy as np, yaml
 from tinygrad import Tensor, dtypes
+from tinygrad.helpers import Timing
 import tinygrad.nn as nn
 import tiktoken, sys
 
-def sample(prompt):
-  enc = tiktoken.get_encoding('gpt2')
-  d_model, d_head, n_heads, n_layers = 512, 128, 4, 6
-  vocab_size, ctx_len = enc.n_vocab, 512
-  model = Transformer(n_layers, vocab_size, d_model, ctx_len, d_head, n_heads, n_heads)
+def sample(prompt, config):
+  enc, hp = tiktoken.get_encoding('gpt2'), config['hyperparams']
+  model = Transformer(hp['n_layers'], enc.n_vocab, hp['d_model'], config['training']['ctx_len'], hp['d_head'], hp['n_heads'], hp['n_heads'])
   nn.state.load_state_dict(model, nn.state.safe_load("model.safetensor"))
 
-  # total_params = sum(p.numel() for p in nn.state.get_parameters(model))
-  # print(f"# params: {total_params/1e6:.1f}M, bytes @ bf16: {2*total_params/1e6:.1f}mb")
+  temp, k = 0.85, 20
 
-  temperature, k = 1.0, 40
+  # pre-fill
+  last_tok = model(Tensor(enc.encode_ordinary(prompt), dtype=dtypes.uint16).unsqueeze(0), temp, k).item()
+  generated = enc.decode([last_tok])
 
-  ids = enc.encode_ordinary(prompt)
-  for _ in range(50):
-    x = Tensor(ids, dtype=dtypes.uint16).unsqueeze(0)
-    logits = model(x)[0, -1] / temperature
-    # tok-k before softmax so no need to renormalize
-    vals,idx = logits.float().topk(k)
-    p = vals.softmax().numpy()
-    ids.append(idx.numpy()[np.random.choice(range(p.shape[0]), p=p)])
-    print(enc.decode(ids))
+  # decode
+  for _ in range(250):
+    last_tok = model(Tensor([last_tok], dtype=dtypes.uint16).unsqueeze(0), temp, k).item()
+    generated += enc.decode([last_tok])
+    print(prompt + generated)
 
 if __name__ == "__main__":
-  if len(sys.argv) < 2:
-    print(f"usage: {sys.argv[0]} <prompt>")
+  if len(sys.argv) < 3:
+    print(f"usage: {sys.argv[0]} <config> <prompt>")
     exit(0)
-  sample(sys.argv[1])
+  sample(sys.argv[2], yaml.safe_load(open(sys.argv[1], "r")))
