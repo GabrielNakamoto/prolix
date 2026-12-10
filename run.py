@@ -1,7 +1,7 @@
 from model import Transformer
 import numpy as np, yaml
-from tinygrad import Tensor, dtypes, TinyJit, Variable
-from tinygrad.helpers import Timing
+from tinygrad import Tensor, dtypes, TinyJit, Variable, Device
+from tinygrad.helpers import Timing, GlobalCounters
 import tinygrad.nn as nn
 import tiktoken, sys
 
@@ -14,7 +14,8 @@ def sample(prompt, config):
 
   # pre-fill
   prompt_toks = enc.encode_ordinary(prompt)
-  last_tok = model(Tensor(prompt_toks, dtype=dtypes.uint16).unsqueeze(0), temp, k, start_pos).item()
+  with Timing("prefill in: "):
+    last_tok = model(Tensor(prompt_toks, dtype=dtypes.uint16).unsqueeze(0), temp, k, start_pos).item()
   start_pos += len(prompt_toks)
   generated = enc.decode([last_tok])
 
@@ -24,7 +25,9 @@ def sample(prompt, config):
   for _ in range(50):
     v = Variable("start_pos", 0, config['training']['ctx_len']).bind(start_pos)
     last_tok = Tensor([last_tok], dtype=dtypes.uint16).unsqueeze(0)
-    last_tok = decode(last_tok, v).item()
+    # gflops, gb/s
+    with Timing("decode: ", on_exit=lambda et: f", {GlobalCounters.global_ops/1e9:.2f} gflops, {GlobalCounters.global_mem/1e9:.2f} GB/s"):
+      last_tok = decode(last_tok, v).item()
     generated += enc.decode([last_tok])
     print(prompt + generated)
     start_pos += 1
