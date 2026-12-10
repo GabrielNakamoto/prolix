@@ -33,12 +33,12 @@ def train(args):
   @Context(TRAINING=1)
   def step(bx:Tensor, by:Tensor):
     optim.zero_grad()
-    loss = model(bx).sparse_categorical_crossentropy(by).backward()
+    loss = model(bx, 0).sparse_categorical_crossentropy(by).backward()
     optim.step()
     return loss
 
   # @TinyJit
-  def batch_eval(x,y): return model(x).sparse_categorical_crossentropy(y, reduction='none').float().mean()
+  def batch_eval(x,y): return model(x, 0).sparse_categorical_crossentropy(y, reduction='none').float().mean()
   def evaluate():
     total, B = 0, 16
     for i in range(valid_data.shape[0] // 16):
