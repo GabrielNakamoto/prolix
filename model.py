@@ -1,7 +1,8 @@
 # take ~4 of a decent Transformer decoder LM pre-trained from first principles
 # this is the science of the future...
 import numpy as np, sys, wandb, yaml
-from tinygrad import Tensor, dtypes, TinyJit, Context
+from typing import Union
+from tinygrad import Tensor, dtypes, TinyJit, Context, Variable
 import tinygrad.nn as nn
 from functools import partial
 
@@ -25,33 +26,32 @@ def _apply_rotary_emb(x, cos, sin):
 
 # **** Attention Mechanisms ****
 class MultiHeadAttention:
-  def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_thetas):
+  def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_thetas, max_ctx):
     self.d_head, self.n_kv_heads, self.n_q_heads = d_head, n_kv_heads, n_q_heads
     self.proj_k = nn.Linear(d_model, d_head*n_kv_heads, bias=False)
     self.proj_q = nn.Linear(d_model, d_head*n_q_heads, bias=False)
     self.proj_v = nn.Linear(d_model, d_head*n_kv_heads, bias=False)
     self.q_norm, self.k_norm = nn.RMSNorm(d_head), nn.RMSNorm(d_head)
     self.rope_cos, self.rope_sin = rope_thetas
-    self.rope_cos.is_param = False
-    self.rope_sin.is_param = False
+    self.rope_cos.is_param, self.rope_sin.is_param = False, False
     self.proj_o = nn.Linear(d_model, d_model)
-    self.k_cache, self.v_cache = None, None
-
-  def __call__(self, x:Tensor):
+    self.max_ctx = max_ctx
+  def __call__(self, x:Tensor, start_pos:Union[Variable,int,None], use_cache=False):
     B, S, _ = x.shape
     q = self.proj_q(x).reshape(B, S, self.n_q_heads, self.d_head).transpose(1,2)
     k = self.proj_k(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
     v = self.proj_v(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
 
-    if self.k_cache is None:
-      self.k_cache, self.v_cache = k.detach(), v.detach()
-    else:
-      self.k_cache, self.v_cache = self.k_cache.cat(k, dim=2), self.v_cache.cat(v, dim=2)
+    if not hasattr(self, "kv_cache"):
+      self.kv_cache = Tensor.zeros(2, B, self.n_kv_heads, self.max_ctx, self.d_head, dtype=k.dtype).contiguous().realize()
 
-    k, v = self.k_cache, self.v_cache
+    self.kv_cache[:, :, :, start_pos:start_pos+S].assign(Tensor.stack(k, v).realize())
+
+    # why does extra/llama do it differently?
+    k, v = self.kv_cache[0], self.kv_cache[1]
 
     q, k = self.q_norm(q), self.k_norm(k)
-    cos, sin = self.rope_cos[..., :S, :], self.rope_sin[..., :S, :]
+    cos, sin = self.rope_cos[..., start_pos:start_pos+S, :], self.rope_sin[..., start_pos:start_pos+S, :]
     q, k = _apply_rotary_emb(q, cos, sin), _apply_rotary_emb(k, cos, sin)
 
     mask = Tensor.full((S, S), True).tril()
@@ -80,30 +80,27 @@ class FFN:
   def __call__(self, x:Tensor): return self.proj_out(self.proj_in(x).relu())
 
 class TransformerBlock:
-  def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin):
+  def __init__(self, d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin, max_ctx):
     self.attn_norm = nn.RMSNorm(d_model)
     self.ffn = SwiGLU(d_model, d_model*4)
     self.ffn_norm = nn.RMSNorm(d_model)
-    self.attn = MultiHeadAttention(d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin)
-
-  def __call__(self, x:Tensor):
-    h = x + self.attn(self.attn_norm(x))
+    self.attn = MultiHeadAttention(d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin, max_ctx)
+  def __call__(self, x:Tensor, start_pos:Union[Variable,int]):
+    h = x + self.attn(self.attn_norm(x), start_pos)
     return h + self.ffn(self.ffn_norm(x))
 
 class Transformer:
   def __init__(self, n_layers, vocab_size, d_model, ctx_len, d_head, n_kv_heads, n_q_heads):
     self.embedding = Tensor.normal(vocab_size, d_model, std=2e-2)
     cos_sin = _precompute_rope_thetas(ctx_len, d_head)
-    self.layers = [TransformerBlock(d_model, d_head, n_kv_heads, n_q_heads, cos_sin) for _ in range(n_layers)]
+    self.layers = [TransformerBlock(d_model, d_head, n_kv_heads, n_q_heads, cos_sin, ctx_len) for _ in range(n_layers)]
     self.out_proj = nn.Linear(d_model, vocab_size)
     # tie equivalent shape embedding matrics, drops ~25.7m params
     self.out_proj.weight = self.embedding
-
-  def __call__(self, x:Tensor, temp, k):
+  def __call__(self, x:Tensor, temp, k, start_pos:Union[Variable, int]):
     x = self.embedding[x]
-    out = x.sequential(self.layers)
-    logits = self.out_proj(out) # un-embed from residual stream
-    logits = logits[0,-1] # latest token + un-batch
+    for b in self.layers: x = b(x, start_pos)
+    logits = self.out_proj(x[0,-1]) # un-embed from residual stream
     return _sample(logits, temp, k)
 
 # top-k + temperatiure
