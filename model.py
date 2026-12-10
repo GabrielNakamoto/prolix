@@ -36,7 +36,7 @@ class MultiHeadAttention:
     self.rope_cos.is_param, self.rope_sin.is_param = False, False
     self.proj_o = nn.Linear(d_model, d_model)
     self.max_ctx = max_ctx
-  def __call__(self, x:Tensor, start_pos:Union[Variable,int,None], use_cache=False):
+  def __call__(self, x:Tensor, start_pos:Union[Variable,int,None], mask, use_cache=False):
     B, S, _ = x.shape
     q = self.proj_q(x).reshape(B, S, self.n_q_heads, self.d_head).transpose(1,2)
     k = self.proj_k(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
@@ -45,19 +45,15 @@ class MultiHeadAttention:
     if not hasattr(self, "kv_cache"):
       self.kv_cache = Tensor.zeros(2, B, self.n_kv_heads, self.max_ctx, self.d_head, dtype=k.dtype).contiguous().realize()
 
-    self.kv_cache[:, :, :, start_pos:start_pos+S].assign(Tensor.stack(k, v).realize())
-
-    # why does extra/llama do it differently?
-    k, v = self.kv_cache[0], self.kv_cache[1]
-
-    q, k = self.q_norm(q), self.k_norm(k)
     cos, sin = self.rope_cos[..., start_pos:start_pos+S, :], self.rope_sin[..., start_pos:start_pos+S, :]
-    q, k = _apply_rotary_emb(q, cos, sin), _apply_rotary_emb(k, cos, sin)
+    q, k = _apply_rotary_emb(self.q_norm(q), cos, sin), _apply_rotary_emb(self.k_norm(k), cos, sin)
 
-    mask = Tensor.full((S, S), True).tril()
+    self.kv_cache[:, :, :, start_pos:start_pos+S].assign(Tensor.stack(k, v).realize())
+    k, v = self.kv_cache[0, :, :, :start_pos+S], self.kv_cache[1, :, :, :start_pos+S]
 
     l = (q @ k.transpose(-2,-1)) / np.sqrt(self.d_head)
-    a = (l + mask.where(0.0, -np.inf)).softmax() @ v
+    if mask is not None: l += mask
+    a = l.softmax() @ v
     o = a.transpose(1,2).flatten(2)
     return self.proj_o(o)
 
@@ -85,8 +81,8 @@ class TransformerBlock:
     self.ffn = SwiGLU(d_model, d_model*4)
     self.ffn_norm = nn.RMSNorm(d_model)
     self.attn = MultiHeadAttention(d_model, d_head, n_kv_heads, n_q_heads, rope_cos_sin, max_ctx)
-  def __call__(self, x:Tensor, start_pos:Union[Variable,int]):
-    h = x + self.attn(self.attn_norm(x), start_pos)
+  def __call__(self, x:Tensor, start_pos:Union[Variable,int], mask):
+    h = x + self.attn(self.attn_norm(x), start_pos, mask)
     return h + self.ffn(self.ffn_norm(x))
 
 class Transformer:
@@ -98,8 +94,13 @@ class Transformer:
     # tie equivalent shape embedding matrics, drops ~25.7m params
     self.out_proj.weight = self.embedding
   def __call__(self, x:Tensor, temp, k, start_pos:Union[Variable, int]):
-    x = self.embedding[x]
-    for b in self.layers: x = b(x, start_pos)
+    x, S = self.embedding[x], x.shape[1]
+
+    # causal mask for prefill, cached
+    if x.shape[1] > 1: mask = Tensor.full((1, 1, S, start_pos+S), -float('inf'), dtype=x.dtype).triu(start_pos+1)
+    else: mask = None
+
+    for b in self.layers: x = b(x, start_pos, mask)
     logits = self.out_proj(x[0,-1]) # un-embed from residual stream
     return _sample(logits, temp, k)
 

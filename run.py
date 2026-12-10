@@ -1,6 +1,6 @@
 from model import Transformer
 import numpy as np, yaml
-from tinygrad import Tensor, dtypes, TinyJit
+from tinygrad import Tensor, dtypes, TinyJit, Variable
 from tinygrad.helpers import Timing
 import tinygrad.nn as nn
 import tiktoken, sys
@@ -18,13 +18,13 @@ def sample(prompt, config):
   start_pos += len(prompt_toks)
   generated = enc.decode([last_tok])
 
-  # JIT capture the graph, way faster otherwise compilation overhead every token sample in sequence
-  # enforces static shape, start_pos bound as Variable
   @TinyJit
-  def decode(last_tok, start_pos): return model(Tensor([last_tok], dtype=dtypes.uint16).unsqueeze(0), temp, k, start_pos)
+  def decode(last_tok, start_pos): return model(last_tok, temp, k, start_pos)
 
-  for _ in range(250):
-    last_tok = decode(last_tok, start_pos).item()
+  for _ in range(50):
+    v = Variable("start_pos", 0, config['training']['ctx_len']).bind(start_pos)
+    last_tok = Tensor([last_tok], dtype=dtypes.uint16).unsqueeze(0)
+    last_tok = decode(last_tok, v).item()
     generated += enc.decode([last_tok])
     print(prompt + generated)
     start_pos += 1
