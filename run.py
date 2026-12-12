@@ -21,12 +21,12 @@ def inference(prompt, config):
   # pre-fill
   prompt_toks = enc.encode_ordinary(prompt)
   with Timing("prefill in: "):
-    last_tok = _sample(model(Tensor(prompt_toks, dtype=dtypes.uint16).unsqueeze(0), start_pos, use_cache=True), temp, k).item()
+    last_tok = _sample(model(Tensor(prompt_toks, dtype=dtypes.uint16).unsqueeze(0), start_pos, use_cache=True)[0,-1], temp, k).item()
   start_pos += len(prompt_toks)
   generated = enc.decode([last_tok])
 
   @TinyJit
-  def decode(last_tok, start_pos): return _sample(model(last_tok, start_pos, use_cache=True), temp, k)
+  def decode(last_tok, start_pos): return _sample(model(last_tok, start_pos, use_cache=True)[0,-1], temp, k)
 
   for _ in range(50):
     v = Variable("start_pos", 0, config['training']['ctx_len']).bind(start_pos)

@@ -45,8 +45,8 @@ class MultiHeadAttention:
     v = self.proj_v(x).reshape(B, S, self.n_kv_heads, self.d_head).transpose(1,2)
 
     if self.n_kv_heads != self.n_q_heads and self.n_kv_heads > 1: # GQA enable broadcasting
-      k = k.repeat_interleave(self.q_heads // self.n_kv_heads, dim=1)
-      v = v.repeat_interleave(self.q_heads // self.n_kv_heads, dim=1)
+      k = k.repeat_interleave(self.n_q_heads // self.n_kv_heads, dim=1)
+      v = v.repeat_interleave(self.n_q_heads // self.n_kv_heads, dim=1)
 
     if use_cache and not hasattr(self, "kv_cache"):
       self.kv_cache = Tensor.zeros(2, B, self.n_kv_heads, self.max_ctx, self.d_head, dtype=k.dtype).contiguous().realize()
@@ -109,4 +109,4 @@ class Transformer:
     else: mask = None
 
     for b in self.layers: x = b(x, start_pos, mask, use_cache)
-    return self.out_proj(x[0,-1]) # un-embed from residual stream
+    return self.out_proj(x) # un-embed from residual stream (B, S, vocab)

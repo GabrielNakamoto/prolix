@@ -31,7 +31,8 @@ def train(args):
 
   @TinyJit
   @Context(TRAINING=1)
-  def step(bx:Tensor, by:Tensor):
+  def step(bx:Tensor, by:Tensor, lr:Tensor):
+    optim.lr.assign(lr)
     optim.zero_grad()
     loss = model(bx, 0).sparse_categorical_crossentropy(by).backward()
     optim.step()
@@ -59,9 +60,8 @@ def train(args):
   valid = 0
   for t in range(n_steps):
     lr_t = cosine_decay(t)
-    optim.lr.assign(lr_t)
     bx, by = get_batch()
-    loss = step(bx, by)
+    loss = step(bx, by, Tensor([lr_t], dtype=dtypes.float32))
 
     if t > 0 and t % tp['valid_steps'] == 0: valid = evaluate()
 
@@ -69,9 +69,11 @@ def train(args):
 
     if args.log: run.log({"loss":loss.float().item(), "lr_t":lr_t, "valid_nll":valid})
     if t > 0 and t % tp['ckpt_steps'] == 0:
-      nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
+      with Context(BEAM=0):
+        nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
 
-  nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
+  with Context(BEAM=0):
+    nn.state.safe_save(nn.state.get_state_dict(model), "model.safetensor")
 
 
 if __name__ == "__main__":
