@@ -4,4 +4,28 @@ datasets:
 * tinystories for quick smoke testing/ablations, 100m tokens
 * subset of nanochat's ClimbMix (shard 0-3 train, shard 4 valid), ~220m tokens
 
-yo, how to make loss go down?
+current architecture:
+- RMS pre-norm
+- QK norm
+- RoPE
+- SwiGLU fully connected
+- Vanilla multi-head attention (GQA with n_kv = n_q)
+- kv caching
+
+to try:
+- MQA/GQA, measure inference time tok/s, preffill/decode and memory access system gains weighed against pre-training loss
+- SWA/MLA? (mostly for fun, want to build up to dsv3->kimi top open source systems)
+- MoE, auxilary load balancing loss at training time. Top-k routing
+
+goals:
+- explain the entire pre-training process and model architecture from first principles to a non technical person.
+This means information theory, propability, systems understandings and deep intuition/heuristics behind transformer framework.
+How does gradient optimization work? 
+What is the point of regularization? 
+How does batch norm/layer norm/RMSNorm differ?
+How to choose batch size/learning rate in joint?
+What are the scaling laws and general relationships (overparamaterization/overfitting) between model size, dataset size and flops (iso plot)?
+What differs between all the popular/development of Attention mechanisms (inference tradeoffs, KV caching)?
+How do Mixture of Experts models/sparse networks improve benchmark performance/loss?
+
+then explore post training (SFT?, GRPO, RLVR, start with papers)
