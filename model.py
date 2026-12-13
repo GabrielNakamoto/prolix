@@ -98,6 +98,7 @@ class Transformer:
     cos_sin = _precompute_rope_thetas(ctx_len, d_head)
     self.layers = [TransformerBlock(d_model, d_head, n_kv_heads, n_q_heads, cos_sin, ctx_len) for _ in range(n_layers)]
     self.out_proj = nn.Linear(d_model, vocab_size)
+    self.out_norm = nn.RMSNorm(d_model)
     # tie equivalent shape embedding matrics, drops ~25.7m params
     self.out_proj.weight = self.embedding
   def __call__(self, x:Tensor, start_pos:Union[Variable, int], use_cache=False):
@@ -109,4 +110,4 @@ class Transformer:
     else: mask = None
 
     for b in self.layers: x = b(x, start_pos, mask, use_cache)
-    return self.out_proj(x) # un-embed from residual stream (B, S, vocab)
+    return self.out_proj(self.out_norm(x)) # un-embed from residual stream (B, S, vocab)
